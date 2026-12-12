@@ -34,6 +34,7 @@ NEGATIVE_COLOR = "#d62728"
 TITLE_MAX_LEN = 30
 TAG_CHANGE_RATE_WINDOW_DAYS = 7
 ARTICLE_COMPARE_MAX = 5
+WEEKDAY_LABELS = ["月", "火", "水", "木", "金", "土", "日"]
 ROW_CLICK_HINT = "クリックで記事別PV推移を表示（Shift/Ctrl+クリックで比較に追加）"
 
 
@@ -321,6 +322,100 @@ def build_pv_increase_trend_chart(
         legend=dict(orientation="v", x=1.02, y=1),
     )
     return pio.to_html(fig, full_html=False, include_plotlyjs=False, div_id="pv-increase-trend-chart")
+
+
+def compute_daily_pv_increases(df: pd.DataFrame) -> pd.DataFrame:
+    """全記事の「前回取得日からのPV増加分」を日付ごとに合算する。
+
+    連続する2スナップショットの両方に存在する記事だけを対象にする（新規記事の初回取得分は
+    増加分ではないため除外）。取得できなかった日をまたぐ場合は gap_days が 2 以上になる。
+    戻り値の列: date, pv_increase, gap_days
+    """
+    columns = ["date", "pv_increase", "gap_days"]
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+    pivot = df.pivot_table(index="snapshot_date", columns="id", values="page_views", aggfunc="last")
+    pivot = pivot.sort_index()
+    dates = pd.to_datetime(pivot.index)
+    diffs = pivot.diff()  # 前回取得時にも存在する記事のみ NaN でない
+    result = pd.DataFrame({
+        "date": pivot.index[1:],
+        "pv_increase": diffs.iloc[1:].sum(axis=1, skipna=True).to_numpy(),
+        "gap_days": (dates[1:] - dates[:-1]).days.to_numpy(),
+    })
+    return result[columns].reset_index(drop=True)
+
+
+def compute_weekly_avg_daily_pv(daily: pd.DataFrame) -> pd.DataFrame:
+    """週（月曜始まり）ごとの1日あたり平均PV増加。取得ギャップは日数で均す。"""
+    if daily.empty:
+        return pd.DataFrame(columns=["week_start", "avg_daily_pv", "days"])
+    d = daily.copy()
+    dt = pd.to_datetime(d["date"])
+    d["week_start"] = (dt - pd.to_timedelta(dt.dt.weekday, unit="D")).dt.strftime("%Y-%m-%d")
+    grouped = d.groupby("week_start").agg(pv=("pv_increase", "sum"), days=("gap_days", "sum")).reset_index()
+    grouped["avg_daily_pv"] = grouped["pv"] / grouped["days"]
+    return grouped[["week_start", "avg_daily_pv", "days"]]
+
+
+def compute_weekday_avg_pv(daily: pd.DataFrame) -> pd.DataFrame:
+    """曜日別の1日あたり平均PV増加（月=0〜日=6）。ギャップ日（gap_days != 1）は除外する。"""
+    columns = ["weekday", "avg_pv", "samples"]
+    one_day = daily[daily["gap_days"] == 1]
+    if one_day.empty:
+        return pd.DataFrame(columns=columns)
+    weekday = pd.to_datetime(one_day["date"]).dt.weekday
+    grouped = one_day.assign(weekday=weekday.to_numpy()).groupby("weekday")["pv_increase"].agg(["mean", "count"])
+    grouped = grouped.reset_index().rename(columns={"mean": "avg_pv", "count": "samples"})
+    return grouped[columns]
+
+
+def build_weekly_avg_pv_chart(daily: pd.DataFrame, start_date: str, end_date: str) -> str:
+    weekly = compute_weekly_avg_daily_pv(daily)
+    if weekly.empty:
+        return ""
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=weekly["week_start"],
+        y=weekly["avg_daily_pv"].round(1),
+        customdata=weekly["days"],
+        marker_color=BRAND_COLOR,
+        name="1日あたりPV",
+        hovertemplate="週開始 %{x}<br>1日あたり: %{y:,.1f} PV<br>集計日数: %{customdata}日<extra></extra>",
+    ))
+    fig.update_layout(
+        title="週別・1日あたり平均PV",
+        xaxis=_range_selector_xaxis(start_date, end_date, default_all=True),
+        yaxis_title="1日あたりPV",
+        template="plotly_white",
+        height=400,
+    )
+    return pio.to_html(fig, full_html=False, include_plotlyjs=False, div_id="weekly-avg-pv-chart")
+
+
+def build_weekday_avg_pv_chart(daily: pd.DataFrame) -> str:
+    weekday = compute_weekday_avg_pv(daily)
+    if weekday.empty:
+        return ""
+    labels = [WEEKDAY_LABELS[int(w)] for w in weekday["weekday"]]
+    colors = [BRAND_COLOR if int(w) < 5 else "#9aa5b1" for w in weekday["weekday"]]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=labels,
+        y=weekday["avg_pv"].round(1),
+        customdata=weekday["samples"],
+        marker_color=colors,
+        name="平均PV",
+        hovertemplate="%{x}曜<br>平均: %{y:,.1f} PV/日<br>サンプル: %{customdata}日<extra></extra>",
+    ))
+    fig.update_layout(
+        title="曜日別・1日あたり平均PV（取得ギャップ日を除く）",
+        yaxis_title="1日あたりPV",
+        template="plotly_white",
+        height=360,
+    )
+    return pio.to_html(fig, full_html=False, include_plotlyjs=False, div_id="weekday-avg-pv-chart")
+
 
 
 def explode_tags(df: pd.DataFrame) -> pd.DataFrame:
@@ -1560,6 +1655,36 @@ def _build_rising_articles_section(
 """
 
 
+def _build_pv_trend_stats_section(weekly_chart: str | None, weekday_chart: str | None) -> str:
+    if not weekly_chart and not weekday_chart:
+        return ""
+    cards = ""
+    if weekly_chart:
+        cards += f"""
+      <div class="card">
+        {weekly_chart}
+      </div>
+"""
+    if weekday_chart:
+        cards += f"""
+      <div class="card">
+        {weekday_chart}
+        <p class="article-hint">取得は毎朝（JST）に行うため、日付ラベルと実際の曜日は最大1日ずれることがあります。</p>
+      </div>
+"""
+    return f"""
+    <details class="section section--collapsible" open>
+      <summary class="section-title">
+        PVトレンド
+        <span class="section-badge section-badge--fixed">週別・曜日別</span>
+      </summary>
+      <div class="section-body">
+        {cards}
+      </div>
+    </details>
+"""
+
+
 def _build_tag_keyword_section(
     tag_chart: str | None, tag_table: str | None,
     keyword_chart: str | None, keyword_table: str | None,
@@ -1624,8 +1749,11 @@ def generate_html(
     keyword_table: str | None = None,
     pv_increase_bar_chart: str | None = None,
     pv_increase_trend_chart: str | None = None,
+    weekly_avg_pv_chart: str | None = None,
+    weekday_avg_pv_chart: str | None = None,
 ) -> str:
     pv_trend_section = _build_pv_trend_section(total_chart, per_article_chart)
+    pv_trend_stats_section = _build_pv_trend_stats_section(weekly_avg_pv_chart, weekday_avg_pv_chart)
     rising_articles_section = _build_rising_articles_section(pv_increase_bar_chart, pv_increase_trend_chart)
     tag_keyword_section = _build_tag_keyword_section(tag_chart, tag_table, keyword_chart, keyword_table)
 
@@ -1686,6 +1814,7 @@ def generate_html(
 
     {article_detail_section}
     {pv_trend_section}
+    {pv_trend_stats_section}
     {rising_articles_section}
     {tag_keyword_section}
   </div>
@@ -1724,6 +1853,10 @@ def main() -> None:
     total_chart = build_total_pv_chart(df_filtered, start_date, end_date)
     per_article_chart = build_per_article_chart(df_filtered, latest_in_range, start_date, end_date)
     chart_data_json = build_chart_data_json(df_filtered)
+
+    daily_increases = compute_daily_pv_increases(df_filtered)
+    weekly_avg_pv_chart = build_weekly_avg_pv_chart(daily_increases, start_date, end_date)
+    weekday_avg_pv_chart = build_weekday_avg_pv_chart(daily_increases)
 
     pv_increases = compute_article_pv_increases(latest_in_range, df_filtered, TAG_CHANGE_RATE_WINDOW_DAYS)
     top_increase_ids = select_top_pv_increase_ids(pv_increases, TOP_N)
@@ -1784,6 +1917,8 @@ def main() -> None:
         keyword_table,
         pv_increase_bar_chart,
         pv_increase_trend_chart,
+        weekly_avg_pv_chart,
+        weekday_avg_pv_chart,
     )
 
     os.makedirs(REPORT_DIR, exist_ok=True)

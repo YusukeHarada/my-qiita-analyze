@@ -613,3 +613,66 @@ class TestLoadData:
         assert not df.empty
         assert "snapshot_date" in df.columns
         assert "page_views" in df.columns
+
+
+def _snap(rows):
+    return pd.DataFrame(
+        [{"id": i, "snapshot_date": d, "page_views": pv} for i, d, pv in rows]
+    )
+
+
+class TestComputeDailyPvIncreases:
+    def test_sums_increase_and_excludes_new_articles(self):
+        from report import compute_daily_pv_increases
+        df = _snap([
+            ("a", "2026-01-01", 100), ("a", "2026-01-02", 110), ("a", "2026-01-03", 130),
+            ("b", "2026-01-03", 5000),  # 新規記事の初回取得分は増加とみなさない
+        ])
+        out = compute_daily_pv_increases(df)
+        assert out["pv_increase"].tolist() == [10, 20]
+        assert out["gap_days"].tolist() == [1, 1]
+
+    def test_gap_days_for_missing_snapshot(self):
+        from report import compute_daily_pv_increases
+        df = _snap([("a", "2026-01-01", 0), ("a", "2026-01-03", 40)])
+        out = compute_daily_pv_increases(df)
+        assert out.to_dict("records") == [{"date": "2026-01-03", "pv_increase": 40.0, "gap_days": 2}]
+
+    def test_empty(self):
+        from report import compute_daily_pv_increases
+        assert compute_daily_pv_increases(_snap([])).empty
+
+
+class TestWeeklyAndWeekdayAverages:
+    def _daily(self):
+        # 2026-01-05 は月曜
+        rows = [("a", f"2026-01-{d:02d}", 100 * (d - 4)) for d in range(5, 13)]
+        from report import compute_daily_pv_increases
+        return compute_daily_pv_increases(_snap(rows))
+
+    def test_weekly_avg_normalises_by_days(self):
+        from report import compute_weekly_avg_daily_pv
+        out = compute_weekly_avg_daily_pv(self._daily())
+        assert out["week_start"].tolist() == ["2026-01-05", "2026-01-12"]
+        assert out["avg_daily_pv"].tolist() == [100.0, 100.0]
+        assert out["days"].tolist() == [6, 1]
+
+    def test_weekday_avg_skips_gap_days(self):
+        from report import compute_weekday_avg_pv, compute_daily_pv_increases
+        df = _snap([("a", "2026-01-05", 0), ("a", "2026-01-06", 10), ("a", "2026-01-08", 50)])
+        out = compute_weekday_avg_pv(compute_daily_pv_increases(df))
+        assert out["weekday"].tolist() == [1]  # 火曜のみ（1/8 は2日ギャップで除外）
+        assert out["avg_pv"].tolist() == [10.0]
+
+
+class TestPvTrendCharts:
+    def test_charts_render_and_empty_returns_blank(self):
+        from report import (build_weekly_avg_pv_chart, build_weekday_avg_pv_chart,
+                            compute_daily_pv_increases)
+        df = _snap([("a", "2026-01-05", 0), ("a", "2026-01-06", 10), ("a", "2026-01-07", 30)])
+        daily = compute_daily_pv_increases(df)
+        assert 'id="weekly-avg-pv-chart"' in build_weekly_avg_pv_chart(daily, "2026-01-01", "2026-01-31")
+        assert 'id="weekday-avg-pv-chart"' in build_weekday_avg_pv_chart(daily)
+        empty = compute_daily_pv_increases(_snap([]))
+        assert build_weekly_avg_pv_chart(empty, "2026-01-01", "2026-01-31") == ""
+        assert build_weekday_avg_pv_chart(empty) == ""
